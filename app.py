@@ -5,7 +5,7 @@ Tabs: Downloader | Proxies (.txt) | Vault | Cloud (Gmail) | Settings
 Security: no secrets in code, encrypted config, TLS verify always ON.
 """
 from __future__ import annotations
-import os, sys, threading, queue, tkinter as tk
+import os, sys, threading, queue, webbrowser, tkinter as tk
 from tkinter import filedialog, messagebox
 from pathlib import Path
 
@@ -13,13 +13,14 @@ import customtkinter as ctk
 
 from security import SecureConfig, setup_logging, validate_mega_url
 from proxy_manager import ProxyPool, ProxyRecord
-from mega_engine import MegaEngine, MegaLink, DownloadJob
+from mega_engine import MegaEngine, MegaLink, DownloadJob, human_size
+from preview_server import PreviewServer
 from vault_manager import VaultManager
 from auth_manager import CloudAuth
 from cloud_sync import CloudSync
 
 APP_NAME = "MEGA Vault Pro"
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.7.0"
 THEME = {"bg": "#06080c", "panel": "#0d1218", "accent": "#ff2b2b", "mint": "#34d399"}
 
 ctk.set_appearance_mode("dark")
@@ -41,6 +42,10 @@ class App(ctk.CTk):
         self.cfg = SecureConfig(BASE_DIR / "config.enc")
         self.pool = ProxyPool(self.cfg, auto_save=True)
         self.engine = MegaEngine(self.cfg, self.pool)
+        self.preview = PreviewServer(self.engine)
+        self._probe_after = None
+        self._last_probe = ""
+        self._preview_info: dict | None = None
         self.vault = VaultManager(self.cfg, BASE_DIR / "vault")
         # ---- cloud (Gmail account + cross-device sync) ----
         self.cloud_auth = CloudAuth(self.cfg, self.engine.session, log)
@@ -87,6 +92,21 @@ class App(ctk.CTk):
                                        fg_color="#0a0e14", border_color="#1e293b")
         self.link_box.pack(fill="x", padx=10)
         self.link_box.insert("1.0", "https://mega.nz/file/XXXX#key...")
+        self._placeholder = True
+        # link paste/type hote hi foran file ki info + preview (button dabane ki zarurat nahi)
+        self.link_box.bind("<FocusIn>", self._clear_placeholder)
+        self.link_box.bind("<<Paste>>", lambda e: self._schedule_probe(60))
+        self.link_box.bind("<KeyRelease>", lambda e: self._schedule_probe(350))
+
+        pv = ctk.CTkFrame(f, fg_color="#121922"); pv.pack(fill="x", padx=10, pady=(8, 0))
+        self.preview_lbl = ctk.CTkLabel(pv, text="👁 Link paste karte hi yahan file ka naam/size aur preview aa jayega.",
+                                        font=("Segoe UI", 12), anchor="w", text_color="#94a3b8")
+        self.preview_lbl.pack(side="left", fill="x", expand=True, padx=12, pady=8)
+        self.auto_preview = ctk.CTkCheckBox(pv, text="Auto-preview", font=("Segoe UI", 12, "bold"))
+        self.auto_preview.pack(side="right", padx=(6, 12)); self.auto_preview.select()
+        self.preview_btn = ctk.CTkButton(pv, text="👁 Preview", width=110, state="disabled",
+                                         fg_color="#0ea5e9", command=self._open_preview)
+        self.preview_btn.pack(side="right", padx=6)
 
         row = ctk.CTkFrame(f, fg_color="transparent"); row.pack(fill="x", padx=10, pady=8)
         ctk.CTkButton(row, text="＋ Queue me Add", fg_color=THEME["accent"],
@@ -103,6 +123,49 @@ class App(ctk.CTk):
         self.job_list.pack(fill="both", expand=True, padx=10, pady=(0, 8))
         self.status = ctk.CTkLabel(f, text="Ready.", font=("Segoe UI", 11), text_color="#94a3b8")
         self.status.pack(anchor="w", padx=12, pady=(0, 8))
+
+    # ---------- instant preview ----------
+    def _clear_placeholder(self, _e=None) -> None:
+        if self._placeholder:
+            self.link_box.delete("1.0", "end"); self._placeholder = False
+
+    def _schedule_probe(self, delay_ms: int) -> None:
+        if self._probe_after:
+            try: self.after_cancel(self._probe_after)
+            except Exception: pass
+        self._placeholder = False
+        self._probe_after = self.after(delay_ms, self._probe_links)
+
+    def _probe_links(self) -> None:
+        links = [l.strip() for l in self.link_box.get("1.0", "end").splitlines()
+                 if validate_mega_url(l.strip())]
+        if not links:
+            return
+        first = links[0]
+        if first == self._last_probe:
+            return
+        self._last_probe = first
+        self.preview_btn.configure(state="disabled")
+        self.preview_lbl.configure(text="⏳ MEGA se file info la rahe hain…", text_color="#94a3b8")
+        solo = len(links) == 1
+
+        def run() -> None:
+            try:
+                info = self.engine.file_info(MegaLink.parse(first))
+                self.events.put(("preview_ready", (info, solo)))
+            except Exception as e:
+                self.events.put(("preview_fail", str(e)[:140]))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _open_preview(self) -> None:
+        info = self._preview_info
+        if not info:
+            return
+        try:
+            webbrowser.open(self.preview.url_for(info))
+            self._say(f"👁 Preview khul gaya: {info['name']}")
+        except Exception as e:
+            messagebox.showerror("Preview", str(e))
 
     def _queue_links(self) -> None:
         raw = self.link_box.get("1.0", "end").splitlines()
@@ -123,11 +186,12 @@ class App(ctk.CTk):
     def _render_job(self, job: DownloadJob) -> None:
         card = ctk.CTkFrame(self.job_list, fg_color="#121922")
         card.pack(fill="x", pady=4, padx=4)
-        ctk.CTkLabel(card, text=f"📦 {job.link.file_id[:12]}…  •  {job.state}",
-                     font=("Segoe UI", 12, "bold"), anchor="w").pack(fill="x", padx=10, pady=(6, 0))
+        lbl = ctk.CTkLabel(card, text=f"📦 {job.link.file_id[:12]}…  •  {job.state}",
+                           font=("Segoe UI", 12, "bold"), anchor="w")
+        lbl.pack(fill="x", padx=10, pady=(6, 0))
         bar = ctk.CTkProgressBar(card, height=10, progress_color=THEME["mint"])
         bar.pack(fill="x", padx=10, pady=6); bar.set(0)
-        job._ui = (card, bar)
+        job._ui = (card, bar, lbl)
 
     def _start_all(self) -> None:
         for job in self.jobs:
@@ -418,11 +482,29 @@ class App(ctk.CTk):
                     self._say(payload)
                 elif kind == "proxies":
                     self._refresh_proxy_ui(); self._update_pill()
+                elif kind == "preview_ready":
+                    info, solo = payload
+                    self._preview_info = info
+                    can = info["kind"] in ("image", "video", "audio", "doc")
+                    self.preview_lbl.configure(
+                        text=f"📄 {info['name']}  •  {human_size(info['size'])}  •  "
+                             + ("preview ready" if can else "is type ka preview nahi (download karein)"),
+                        text_color=THEME["mint"])
+                    self.preview_btn.configure(state="normal" if can else "disabled")
+                    if can and solo and self.auto_preview.get():
+                        self._open_preview()
+                elif kind == "preview_fail":
+                    self._last_probe = ""
+                    self._preview_info = None
+                    self.preview_lbl.configure(text=f"⚠ {payload}", text_color="#f87171")
                 elif kind == "progress":
                     job, frac = payload
                     if hasattr(job, "_ui") and job._ui:
-                        _, bar = job._ui
+                        _, bar, lbl = job._ui
                         bar.set(max(0.0, min(1.0, frac)))
+                        spd = f"  •  {human_size(int(job.speed))}/s" if job.speed else ""
+                        lbl.configure(text=f"📦 {job.name or job.link.file_id[:12]}  •  "
+                                           f"{job.state}  •  {frac*100:.0f}%{spd}")
                 elif kind == "vault":
                     self._refresh_vault_ui()
         except queue.Empty:
